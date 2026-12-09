@@ -1,6 +1,6 @@
 {
-    "name": "pup_alert",
-    "short_name": "pup_alert",
+    "name": "PUP-ALERT",
+    "short_name": "PUP-ALERT",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",
