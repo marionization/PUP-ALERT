@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../models/accessibility_settings.dart';
 import '../../models/report_model.dart';
 import '../../services/auth_service.dart';
+import '../../services/report_period_filter.dart';
 import '../../services/report_service.dart';
 import '../analytics/analytics_screen.dart';
 import '../auth/login_screen.dart';
@@ -76,8 +77,19 @@ class _DashboardScreenState extends State<DashboardScreen> {
   ];
 
   @override
+  void dispose() {
+    reportPeriodFilter.removeListener(_onPeriodChanged);
+    super.dispose();
+  }
+
+  void _onPeriodChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
   void initState() {
     super.initState();
+    reportPeriodFilter.addListener(_onPeriodChanged);
     _userName = widget.userName;
     _studentId = widget.studentId;
     _firstName = widget.firstName.isNotEmpty
@@ -1038,6 +1050,22 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 list = list.where((r) => _isMyReport(r, currentUid)).toList();
               }
 
+              // Campus Reports follow the period chosen in Campus Analytics
+              Widget? periodBar;
+              if (!onlyMyReports) {
+                final campusAll = list;
+                list = reportPeriodFilter.value.apply(list);
+                periodBar = Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: ReportPeriodFilterBar(
+                    settings: _settings,
+                    availableYears: availableReportYears(campusAll),
+                    shownCount: list.length,
+                    allCount: campusAll.length,
+                  ),
+                );
+              }
+
               // Filter by tab status
               if (currentStatus != 'All') {
                 list = list.where((r) => r.status == currentStatus).toList();
@@ -1051,7 +1079,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               }
 
               if (list.isEmpty) {
-                return Center(
+                final emptyState = Center(
                   child: Column(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
@@ -1073,6 +1101,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     ],
                   ),
                 );
+                if (periodBar == null) return emptyState;
+                return ListView(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: _settings.cardPadding,
+                    vertical: 8,
+                  ),
+                  children: [
+                    periodBar,
+                    const SizedBox(height: 40),
+                    emptyState,
+                  ],
+                );
               }
 
               return ListView.builder(
@@ -1080,8 +1120,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   horizontal: _settings.cardPadding,
                   vertical: 8,
                 ),
-                itemCount: list.length,
+                itemCount: list.length + (periodBar != null ? 1 : 0),
                 itemBuilder: (context, index) {
+                  if (periodBar != null) {
+                    if (index == 0) return periodBar;
+                    index -= 1;
+                  }
                   final report = list[index];
                   return _buildReportItem(report, isAdmin);
                 },

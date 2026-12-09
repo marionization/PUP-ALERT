@@ -1,7 +1,7 @@
 import 'dart:convert';
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -372,14 +372,66 @@ class AIService {
       }
     }
 
-    return _verifyWithOnDeviceVision(
+    final local = await _verifyWithOnDeviceVision(
       imageBytes: imageBytes,
       fileName: fileName,
       reportTitle: reportTitle,
       reportDescription: reportDescription,
       selectedCategory: selectedCategory,
     );
+
+    // The on-device check only looks at pixel colors and cannot reliably
+    // recognise a thumbs up, so tell the student how to get accurate results.
+    final note = apiKey.isEmpty
+        ? 'Limited offline check: add a Gemini API key in AI Vision Settings for accurate thumbs-up detection.'
+        : 'Gemini Vision was unavailable (${lastGeminiError ?? 'unknown error'}), so a limited offline check was used. Tap re-verify to try again.';
+    return AIImageVerificationResult(
+      isAcceptable: local.isAcceptable,
+      needsMoreContext: local.needsMoreContext,
+      confidence: local.confidence,
+      detectedSubject: local.detectedSubject,
+      suggestedCategory: local.suggestedCategory,
+      feedback: '${local.feedback}\n\n$note',
+      engineUsed: 'On-device check (limited)',
+    );
   }
+
+  /// Shrinks large phone photos (max 1280px side) and re-encodes them as PNG,
+  /// so uploads are fast and HEIC/WebP files are sent in a format Gemini reads.
+  static Future<Uint8List?> _prepareImageForVision(Uint8List bytes) async {
+    try {
+      final probe = await (await ui.instantiateImageCodec(bytes)).getNextFrame();
+      final w = probe.image.width;
+      final h = probe.image.height;
+      const maxSide = 1280;
+      ui.Image image = probe.image;
+      if (w > maxSide || h > maxSide) {
+        final scale = maxSide / (w > h ? w : h);
+        final codec = await ui.instantiateImageCodec(
+          bytes,
+          targetWidth: (w * scale).round(),
+          targetHeight: (h * scale).round(),
+        );
+        image = (await codec.getNextFrame()).image;
+      }
+      final png = await image.toByteData(format: ui.ImageByteFormat.png);
+      return png?.buffer.asUint8List();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String _guessMimeType(String fileName) {
+    final lower = fileName.toLowerCase();
+    if (lower.endsWith('.png')) return 'image/png';
+    if (lower.endsWith('.webp')) return 'image/webp';
+    if (lower.endsWith('.heic') || lower.endsWith('.heif')) return 'image/heic';
+    return 'image/jpeg';
+  }
+
+  /// Last Gemini error, shown to the student when the app has to fall back
+  /// to the limited on-device check.
+  static String? lastGeminiError;
 
   static Future<AIImageVerificationResult?> _verifyWithGeminiVision({
     required String apiKey,
@@ -389,35 +441,35 @@ class AIService {
     required String reportDescription,
     required String selectedCategory,
   }) async {
+    lastGeminiError = null;
     try {
-      final isPng = fileName.toLowerCase().endsWith('.png');
-      final mimeType = isPng ? 'image/png' : 'image/jpeg';
-      final base64Image = base64Encode(imageBytes);
+      final prepared = await _prepareImageForVision(imageBytes);
+      final mimeType = prepared != null ? 'image/png' : _guessMimeType(fileName);
+      final base64Image = base64Encode(prepared ?? imageBytes);
 
       final prompt = '''
-You are the PUP-ALERT Campus Incident Photo Verification AI for Polytechnic University of the Philippines.
-A student is submitting a campus incident report with the following details:
-- Reported Title: "${reportTitle.trim()}"
-- Selected Category: "${selectedCategory.trim()}" (Allowed categories: Facilities, Maintenance, Safety, Cleanliness, Equipment)
-- Reported Description: "${reportDescription.trim()}"
+You verify photos attached to campus incident reports for PUP-ALERT (Polytechnic University of the Philippines).
 
-STRICT VERIFICATION REQUIREMENTS — BOTH MUST BE TRUE FOR isAcceptable = true:
-1. CATEGORY & INCIDENT MATCH: The photo must show a real physical environment or campus issue matching one of the 5 official categories (Facilities, Maintenance, Safety, Cleanliness, Equipment) and aligning with the reported Title/Description.
-2. PERSON STANDING WITH THUMBS UP (👍): Someone MUST be visible standing at the scene giving a clear THUMBS UP gesture (👍) in the photo as live proof of on-site reporting.
+Report details:
+- Title: "${reportTitle.trim()}"
+- Selected category: "${selectedCategory.trim()}"
+- Description: "${reportDescription.trim()}"
 
-Reject the photo (isAcceptable: false) if:
-- There is NO person or NO thumbs-up gesture (👍) visible in the photo.
-- It is just a close-up face selfie without a thumbs-up gesture and without the reported facility/incident scene.
-- It is a meme, anime/cartoon, pet, food, video game, blank/black frame, or unrelated to the 5 categories (Facilities, Maintenance, Safety, Cleanliness, Equipment).
+Look at the photo carefully and answer each field honestly. Fill in the description fields first, then decide.
 
-Respond strictly with valid JSON matching this schema:
-{
-  "isAcceptable": true or false,
-  "confidence": 0.0 to 1.0,
-  "detectedSubject": "short description of what is visible (including whether person standing with thumbs-up and incident are present)",
-  "suggestedCategory": "one of: Facilities, Maintenance, Safety, Cleanliness, Equipment",
-  "feedback": "1-2 sentence explanation for the student explaining why the photo passed or which requirement failed"
-}
+THUMBS-UP CHECK (most important):
+- A thumbs up is a hand closed into a fist with the THUMB extended and pointing UPWARD (👍).
+- Inspect EVERY hand in the image, including small, distant, blurry, partly cut-off or off-center hands, and the photographer's own hand held in front of the camera.
+- Either hand counts. Left or right counts. The thumb may be tilted up to about 45 degrees from vertical.
+- It is NOT a thumbs up if: the thumb points down or sideways, the hand is open/waving, it is a peace sign, a fist without an extended thumb, or a pointing finger.
+- If a thumbs up is clearly visible anywhere in the photo, set thumbsUpVisible to true even if the person's face or full body is not shown.
+
+INCIDENT CHECK:
+- showsCampusIssue is true if the photo shows a real physical place or object with an issue that could fall under Facilities, Maintenance, Safety, Cleanliness, or Equipment (e.g. broken furniture, leaks, trash, damaged walls/floors, broken devices, hazards). Be reasonable: a hallway, classroom or restroom with a visible problem counts.
+- isInappropriate is true for memes, cartoons/anime, screenshots, video games, pets, food, blank/black frames, or explicit content.
+
+suggestedCategory must be exactly one of: Facilities, Maintenance, Safety, Cleanliness, Equipment.
+feedback: 1-2 friendly sentences for the student explaining what was found and, if something is missing, exactly what to retake.
 ''';
 
       final uri = Uri.parse(
@@ -432,71 +484,143 @@ Respond strictly with valid JSON matching this schema:
               'contents': [
                 {
                   'parts': [
-                    {'text': prompt},
                     {
-                      'inline_data': {
-                        'mime_type': mimeType,
-                        'data': base64Image,
-                      },
+                      'inline_data': {'mime_type': mimeType, 'data': base64Image},
                     },
+                    {'text': prompt},
                   ],
                 },
               ],
               'generationConfig': {
+                'temperature': 0.0,
                 'responseMimeType': 'application/json',
-                'temperature': 0.1,
+                'responseSchema': {
+                  'type': 'OBJECT',
+                  'properties': {
+                    'sceneDescription': {'type': 'STRING'},
+                    'handsDescription': {'type': 'STRING'},
+                    'personVisible': {'type': 'BOOLEAN'},
+                    'thumbsUpVisible': {'type': 'BOOLEAN'},
+                    'thumbsUpConfidence': {'type': 'NUMBER'},
+                    'showsCampusIssue': {'type': 'BOOLEAN'},
+                    'isInappropriate': {'type': 'BOOLEAN'},
+                    'suggestedCategory': {
+                      'type': 'STRING',
+                      'enum': categories,
+                    },
+                    'feedback': {'type': 'STRING'},
+                  },
+                  'required': [
+                    'sceneDescription',
+                    'handsDescription',
+                    'personVisible',
+                    'thumbsUpVisible',
+                    'thumbsUpConfidence',
+                    'showsCampusIssue',
+                    'isInappropriate',
+                    'suggestedCategory',
+                    'feedback',
+                  ],
+                  'propertyOrdering': [
+                    'sceneDescription',
+                    'handsDescription',
+                    'personVisible',
+                    'thumbsUpVisible',
+                    'thumbsUpConfidence',
+                    'showsCampusIssue',
+                    'isInappropriate',
+                    'suggestedCategory',
+                    'feedback',
+                  ],
+                },
               },
             }),
           )
-          .timeout(const Duration(seconds: 15));
+          .timeout(const Duration(seconds: 45));
 
-      if (response.statusCode == 200) {
-        final decoded = jsonDecode(response.body) as Map<String, dynamic>;
-        final candidates = decoded['candidates'] as List<dynamic>?;
-        if (candidates != null && candidates.isNotEmpty) {
-          final content =
-              candidates.first['content'] as Map<String, dynamic>?;
-          final parts = content?['parts'] as List<dynamic>?;
-          final rawText = parts?.first['text']?.toString() ?? '';
-          if (rawText.isNotEmpty) {
-            final cleanedJson = rawText
-                .replaceAll('```json', '')
-                .replaceAll('```', '')
-                .trim();
-            final resultJson =
-                jsonDecode(cleanedJson) as Map<String, dynamic>;
-            final isAcceptable = resultJson['isAcceptable'] == true;
-            final confidence =
-                (resultJson['confidence'] as num?)?.toDouble() ?? 0.9;
-            final detectedSubject =
-                resultJson['detectedSubject']?.toString() ??
-                'Analyzed visual content';
-            final suggestedCat =
-                resultJson['suggestedCategory']?.toString() ??
-                selectedCategory;
-            final feedback =
-                resultJson['feedback']?.toString() ??
-                (isAcceptable
-                    ? 'Photo verified: Person standing with thumbs-up (👍) at the $selectedCategory incident scene.'
-                    : 'Photo rejected: Must show someone standing with a thumbs up (👍) at the reported $selectedCategory issue.');
+      if (response.statusCode != 200) {
+        lastGeminiError = 'Gemini HTTP ${response.statusCode}';
+        try {
+          final err = jsonDecode(response.body) as Map<String, dynamic>;
+          final msg = (err['error'] as Map<String, dynamic>?)?['message'];
+          if (msg != null) lastGeminiError = '$lastGeminiError: $msg';
+        } catch (_) {}
+        debugPrint('AI VISION: $lastGeminiError');
+        return null;
+      }
 
-            return AIImageVerificationResult(
-              isAcceptable: isAcceptable,
-              confidence: confidence.clamp(0.0, 1.0),
-              detectedSubject: detectedSubject,
-              suggestedCategory: categories.contains(suggestedCat)
-                  ? suggestedCat
-                  : selectedCategory,
-              feedback: feedback,
-              engineUsed: 'Gemini Vision AI',
-            );
-          }
+      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      final candidates = decoded['candidates'] as List<dynamic>?;
+      if (candidates == null || candidates.isEmpty) {
+        lastGeminiError = 'Gemini returned no answer (the photo may have been blocked).';
+        debugPrint('AI VISION: ${response.body}');
+        return null;
+      }
+      final parts =
+          (candidates.first['content'] as Map<String, dynamic>?)?['parts']
+              as List<dynamic>? ??
+          const [];
+      final rawText = parts
+          .whereType<Map<String, dynamic>>()
+          .where((p) => p['thought'] != true && p['text'] != null)
+          .map((p) => p['text'].toString())
+          .join()
+          .replaceAll('```json', '')
+          .replaceAll('```', '')
+          .trim();
+      if (rawText.isEmpty) {
+        lastGeminiError = 'Gemini returned an empty answer.';
+        return null;
+      }
+
+      final r = jsonDecode(rawText) as Map<String, dynamic>;
+      debugPrint('AI VISION: $r');
+
+      final thumbsConf =
+          ((r['thumbsUpConfidence'] as num?)?.toDouble() ?? 0).clamp(0.0, 1.0);
+      final thumbsUp = r['thumbsUpVisible'] == true && thumbsConf >= 0.5;
+      final showsIssue = r['showsCampusIssue'] == true;
+      final inappropriate = r['isInappropriate'] == true;
+      final isAcceptable = thumbsUp && showsIssue && !inappropriate;
+
+      final suggestedCat = r['suggestedCategory']?.toString() ?? selectedCategory;
+      final scene = r['sceneDescription']?.toString() ?? '';
+      final hands = r['handsDescription']?.toString() ?? '';
+
+      String feedback = r['feedback']?.toString().trim() ?? '';
+      if (feedback.isEmpty) {
+        if (inappropriate) {
+          feedback = 'Rejected: This does not look like a real campus incident photo.';
+        } else if (!thumbsUp) {
+          feedback =
+              'Rejected: No clear thumbs up (👍) was found. Retake the photo with someone (or your own hand) giving a clear thumbs up at the incident.';
+        } else if (!showsIssue) {
+          feedback =
+              'Rejected: Thumbs up found, but the campus issue is not visible. Retake the photo so the problem is in the frame.';
+        } else {
+          feedback = 'Verified: Thumbs up (👍) and the campus issue are both visible.';
         }
       }
-    } catch (_) {
-      // Fall back to on-device vision analyzer if offline or API key invalid
+
+      return AIImageVerificationResult(
+        isAcceptable: isAcceptable,
+        confidence: isAcceptable ? thumbsConf : (1 - thumbsConf).clamp(0.6, 1.0),
+        detectedSubject: [
+          if (scene.isNotEmpty) scene,
+          if (hands.isNotEmpty) 'Hands: $hands',
+          'Thumbs up: ${thumbsUp ? 'yes' : 'no'} (${(thumbsConf * 100).round()}%)',
+        ].join(' • '),
+        suggestedCategory: categories.contains(suggestedCat)
+            ? suggestedCat
+            : selectedCategory,
+        feedback: feedback,
+        engineUsed: 'Gemini Vision AI',
+      );
+    } catch (e) {
+      lastGeminiError = 'Gemini request failed: $e';
+      debugPrint('AI VISION: $lastGeminiError');
+      return null;
     }
-    return null;
   }
 
   static Future<AIImageVerificationResult> _verifyWithOnDeviceVision({

@@ -5,6 +5,7 @@ import 'package:intl/intl.dart';
 import '../../models/accessibility_settings.dart';
 import '../../models/report_model.dart';
 import '../../services/auth_service.dart';
+import '../../services/report_period_filter.dart';
 import '../../services/report_service.dart';
 import '../analytics/analytics_screen.dart';
 import '../polls/polls_screen.dart';
@@ -43,6 +44,22 @@ class _PupWebPortalState extends State<PupWebPortal> {
   final _reportService = ReportService();
   final _authService = AuthService();
   final _firestore = FirebaseFirestore.instance;
+
+  @override
+  void initState() {
+    super.initState();
+    reportPeriodFilter.addListener(_onPeriodChanged);
+  }
+
+  @override
+  void dispose() {
+    reportPeriodFilter.removeListener(_onPeriodChanged);
+    super.dispose();
+  }
+
+  void _onPeriodChanged() {
+    if (mounted) setState(() {});
+  }
 
   WebMainTab _activeTab = WebMainTab.home;
   int _selectedSubNavIndex =
@@ -1806,9 +1823,10 @@ class _PupWebPortalState extends State<PupWebPortal> {
     List<Report> allReports,
   ) {
     // Student sees their own reports on My Reports, Admin sees all reports
+    // Admin's Campus Reports follow the same period chosen in Campus Analytics
     final visibleReports = !isAdmin
         ? allReports.where((r) => _isMyReport(r, currentUid)).toList()
-        : allReports;
+        : reportPeriodFilter.value.apply(allReports);
 
     final inboxCount = visibleReports.length;
 
@@ -1918,6 +1936,16 @@ class _PupWebPortalState extends State<PupWebPortal> {
               ),
             ),
             const SizedBox(height: 24),
+
+            if (isAdmin) ...[
+              ReportPeriodFilterBar(
+                settings: widget.settings,
+                availableYears: availableReportYears(allReports),
+                shownCount: visibleReports.length,
+                allCount: allReports.length,
+              ),
+              const SizedBox(height: 20),
+            ],
 
             // Two-Column Grid: Left Sub-Menu & Right Data Table
             Row(
