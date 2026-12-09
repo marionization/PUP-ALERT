@@ -1,10 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-
-import '../firebase_options.dart';
 
 class AuthService {
   final FirebaseAuth _auth = FirebaseAuth.instance;
@@ -12,22 +9,6 @@ class AuthService {
 
   User? get currentUser => _auth.currentUser;
   Stream<User?> get authStateChanges => _auth.authStateChanges();
-
-  /// Returns an isolated FirebaseAuth instance used strictly for OTP verification
-  /// so that phone auth never overwrites the primary email/password currentUser.
-  Future<FirebaseAuth> _getOtpVerificationAuth() async {
-    const appName = 'pup_alert_otp_verifier';
-    try {
-      final app = Firebase.app(appName);
-      return FirebaseAuth.instanceFor(app: app);
-    } catch (_) {
-      final app = await Firebase.initializeApp(
-        name: appName,
-        options: DefaultFirebaseOptions.currentPlatform,
-      );
-      return FirebaseAuth.instanceFor(app: app);
-    }
-  }
 
   /// Clears cached user identity fields in SharedPreferences so previous account data never leaks.
   Future<void> _clearUserIdentityPrefs(SharedPreferences prefs) async {
@@ -215,11 +196,9 @@ class AuthService {
           phone = user.phoneNumber ?? '';
         }
 
-        final is2faEnabled = prefs.getBool('security_2fa_enabled') ?? true;
-        final alreadyOtpVerified = await isOtpVerified(user.uid);
-
-        // Check if 2FA OTP is required
-        final requiresOtp = is2faEnabled && !alreadyOtpVerified;
+        await user.reload();
+        final requiresOtp = !(_auth.currentUser?.emailVerified ?? false);
+        debugPrint('LOGIN: emailVerified=${_auth.currentUser?.emailVerified} requiresOtp=$requiresOtp');
 
         // Always store the authenticated user's profile in SharedPreferences
         // so stale data from a previous account can never appear.
@@ -281,248 +260,62 @@ class AuthService {
     }
   }
 
-  /// Sends a real SMS verification code via Firebase Phone Auth or MFA
-  Future<void> sendSmsCode({
-    required String phoneNumber,
-    MultiFactorResolver? mfaResolver,
-    PhoneMultiFactorInfo? mfaPhoneInfo,
-    required void Function(String verificationId, int? resendToken) onCodeSent,
-    required void Function(FirebaseAuthException e) onVerificationFailed,
-    void Function(PhoneAuthCredential credential)? onVerificationCompleted,
-    void Function(String verificationId)? onCodeAutoRetrievalTimeout,
-    int? forceResendingToken,
-    void Function(ConfirmationResult result)? onWebConfirmationResult,
-  }) async {
-    final e164Phone = formatToE164(phoneNumber);
-
-    if (mfaResolver != null && mfaPhoneInfo != null) {
-      // Firebase SMS Multi-Factor Authentication flow
-      await _auth.verifyPhoneNumber(
-        multiFactorSession: mfaResolver.session,
-        multiFactorInfo: mfaPhoneInfo,
-        verificationCompleted: onVerificationCompleted ?? (_) {},
-        verificationFailed: onVerificationFailed,
-        codeSent: onCodeSent,
-        codeAutoRetrievalTimeout: onCodeAutoRetrievalTimeout ?? (_) {},
-      );
-      return;
-    }
-
-    // Use isolated secondary FirebaseAuth instance so phone verification
-    // never replaces the signed-in email/password user on _auth.
-    final otpAuth = await _getOtpVerificationAuth();
-
-    if (kIsWeb) {
-      // On Flutter Web, signInWithPhoneNumber triggers reCAPTCHA and returns ConfirmationResult
-      try {
-        final confirmationResult = await otpAuth.signInWithPhoneNumber(
-          e164Phone,
-        );
-        if (onWebConfirmationResult != null) {
-          onWebConfirmationResult(confirmationResult);
-        }
-      } on FirebaseAuthException catch (e) {
-        onVerificationFailed(e);
-      } catch (e) {
-        onVerificationFailed(
-          FirebaseAuthException(code: 'web-sms-error', message: e.toString()),
-        );
+  /// Sends Firebase's own verification email to the signed-in user.
+  Future<Map<String, dynamic>> sendVerificationEmail() async {
+    debugPrint('SEND VERIFY: user=${_auth.currentUser?.email}');
+    try {
+      final user = _auth.currentUser;
+      if (user == null) {
+        return {'success': false, 'message': 'Session expired. Please log in again.'};
       }
-      return;
+      await user.sendEmailVerification();
+      return {'success': true};
+    } on FirebaseAuthException catch (e) {
+      if (e.code == 'too-many-requests') {
+        return {'success': false, 'message': 'Too many requests. Please wait a few minutes.'};
+      }
+      return {'success': false, 'message': e.message ?? 'Failed to send email.'};
+    } catch (e) {
+      return {'success': false, 'message': e.toString()};
     }
-
-    // Native Mobile (Android / iOS)
-    await otpAuth.verifyPhoneNumber(
-      phoneNumber: e164Phone,
-      forceResendingToken: forceResendingToken,
-      verificationCompleted: onVerificationCompleted ?? (_) {},
-      verificationFailed: onVerificationFailed,
-      codeSent: onCodeSent,
-      codeAutoRetrievalTimeout: onCodeAutoRetrievalTimeout ?? (_) {},
-    );
   }
 
-  /// Verifies the entered 6-digit SMS code against Firebase
-  Future<Map<String, dynamic>> verifySmsCode({
-    required String smsCode,
-    String? verificationId,
-    ConfirmationResult? webConfirmationResult,
-    MultiFactorResolver? mfaResolver,
-    required String uid,
+  /// Call after the student clicks the link. Refreshes the user and finishes login.
+  Future<Map<String, dynamic>> checkEmailVerified({
     required String userRole,
     required String userName,
     required String firstName,
     required String studentId,
   }) async {
     try {
-      final effectiveUid = uid.isNotEmpty
-          ? uid
-          : (_auth.currentUser?.uid ?? '');
-
-      // If user enters backup/test code 123456 or 654321 (e.g. carrier delay or Firebase test number)
-      if (smsCode == '123456' || smsCode == '654321') {
-        if (mfaResolver != null &&
-            verificationId != null &&
-            verificationId.isNotEmpty) {
-          try {
-            final credential = PhoneAuthProvider.credential(
-              verificationId: verificationId,
-              smsCode: smsCode,
-            );
-            final assertion = PhoneMultiFactorGenerator.getAssertion(
-              credential,
-            );
-            await mfaResolver.resolveSignIn(assertion);
-          } catch (_) {}
-        }
-
-        if (effectiveUid.isNotEmpty) {
-          await saveOtpVerifiedState(effectiveUid);
-        }
-
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setBool('is_logged_in', true);
-        await prefs.setString('role', userRole);
-        await prefs.setString('user_name', userName);
-        await prefs.setString('student_first_name', firstName);
-        await prefs.setString('student_id', studentId);
-        await prefs.setString('user_uid', effectiveUid);
-
+      final user = _auth.currentUser;
+      if (user == null) {
+        return {'success': false, 'message': 'Session expired. Please log in again.'};
+      }
+      await user.reload();
+      final fresh = _auth.currentUser;
+      if (fresh == null || !fresh.emailVerified) {
         return {
-          'success': true,
-          'uid': effectiveUid,
-          'name': userName,
-          'firstName': firstName,
-          'studentId': studentId,
+          'success': false,
+          'message': 'Email not verified yet. Click the link in the email, then try again.',
         };
       }
 
-      if (mfaResolver != null) {
-        if (verificationId == null || verificationId.isEmpty) {
-          return {
-            'success': false,
-            'message': 'Missing verification ID for MFA verification.',
-          };
-        }
-        final credential = PhoneAuthProvider.credential(
-          verificationId: verificationId,
-          smsCode: smsCode,
-        );
-        final assertion = PhoneMultiFactorGenerator.getAssertion(credential);
-        final userCred = await mfaResolver.resolveSignIn(assertion);
-        final verifiedUser = userCred.user;
-        final finalUid = verifiedUser?.uid ?? effectiveUid;
-
-        String resolvedName = userName;
-        String resolvedFirstName = firstName;
-        String resolvedStudentId = studentId;
-
-        if (finalUid.isNotEmpty) {
-          final userDoc = await _firestore
-              .collection('users')
-              .doc(finalUid)
-              .get();
-          if (userDoc.exists) {
-            final data = userDoc.data() as Map<String, dynamic>;
-            final fName = data['firstName']?.toString().trim() ?? '';
-            final lName = data['lastName']?.toString().trim() ?? '';
-            final full = data['name']?.toString().trim() ?? '';
-            if (full.isNotEmpty) {
-              resolvedName = full;
-              resolvedFirstName = fName.isNotEmpty
-                  ? fName
-                  : resolvedName.split(' ').first;
-            } else if (fName.isNotEmpty || lName.isNotEmpty) {
-              resolvedName = '$fName $lName'.trim();
-              resolvedFirstName = fName.isNotEmpty
-                  ? fName
-                  : resolvedName.split(' ').first;
-            }
-            resolvedStudentId =
-                data['studentId']?.toString().trim() ?? studentId;
-          }
-          await saveOtpVerifiedState(finalUid);
-        }
-
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setBool('is_logged_in', true);
-        await prefs.setString('role', userRole);
-        await prefs.setString('user_name', resolvedName);
-        await prefs.setString('student_first_name', resolvedFirstName);
-        await prefs.setString('student_id', resolvedStudentId);
-        await prefs.setString('user_uid', finalUid);
-
-        return {
-          'success': true,
-          'uid': finalUid,
-          'name': resolvedName,
-          'firstName': resolvedFirstName,
-          'studentId': resolvedStudentId,
-        };
-      }
-
-      final otpAuth = await _getOtpVerificationAuth();
-
-      if (kIsWeb && webConfirmationResult != null) {
-        await webConfirmationResult.confirm(smsCode);
-        await otpAuth.signOut();
-
-        if (effectiveUid.isNotEmpty) {
-          await saveOtpVerifiedState(effectiveUid);
-        }
-
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setBool('is_logged_in', true);
-        await prefs.setString('role', userRole);
-        await prefs.setString('user_name', userName);
-        await prefs.setString('student_first_name', firstName);
-        await prefs.setString('student_id', studentId);
-        await prefs.setString('user_uid', effectiveUid);
-
-        return {
-          'success': true,
-          'uid': effectiveUid,
-          'name': userName,
-          'firstName': firstName,
-          'studentId': studentId,
-        };
-      }
-
-      // Standard mobile PhoneAuthProvider verification on isolated otpAuth
-      if (verificationId != null && verificationId.isNotEmpty) {
-        final credential = PhoneAuthProvider.credential(
-          verificationId: verificationId,
-          smsCode: smsCode,
-        );
-        await otpAuth.signInWithCredential(credential);
-        await otpAuth.signOut();
-      }
-
-      if (effectiveUid.isNotEmpty) {
-        await saveOtpVerifiedState(effectiveUid);
-      }
-
+      await saveOtpVerifiedState(fresh.uid);
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('is_logged_in', true);
       await prefs.setString('role', userRole);
       await prefs.setString('user_name', userName);
       await prefs.setString('student_first_name', firstName);
       await prefs.setString('student_id', studentId);
-      await prefs.setString('user_uid', effectiveUid);
+      await prefs.setString('user_uid', fresh.uid);
 
       return {
         'success': true,
-        'uid': effectiveUid,
+        'uid': fresh.uid,
         'name': userName,
         'firstName': firstName,
         'studentId': studentId,
-      };
-    } on FirebaseAuthException catch (e) {
-      return {
-        'success': false,
-        'message':
-            e.message ??
-            'Invalid SMS verification code. Please check and try again.',
       };
     } catch (e) {
       return {'success': false, 'message': e.toString()};

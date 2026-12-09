@@ -5,6 +5,7 @@ import '../../models/accessibility_settings.dart';
 import '../../models/report_model.dart';
 import '../../models/survey_model.dart';
 import '../../services/analytics_service.dart';
+import '../../services/report_period_filter.dart';
 import '../../services/report_service.dart';
 import '../../theme/app_theme.dart';
 
@@ -31,6 +32,24 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
   int _docRowsPerPage = 10;
   bool _exportCurrentPageOnly = false;
   final List<int> _docPageSizeOptions = [5, 10, 15, 25];
+
+  @override
+  void initState() {
+    super.initState();
+    reportPeriodFilter.addListener(_onPeriodChanged);
+  }
+
+  @override
+  void dispose() {
+    reportPeriodFilter.removeListener(_onPeriodChanged);
+    super.dispose();
+  }
+
+  void _onPeriodChanged() {
+    if (mounted) setState(() => _docCurrentPage = 1);
+  }
+
+  String get _periodLabel => reportPeriodFilter.value.label;
 
   void _showSurveysPopup(
     BuildContext context,
@@ -300,6 +319,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
       final fileName = await AnalyticsService.downloadCsv(
         reports: reports,
         rowsPerPage: _docRowsPerPage,
+        periodLabel: _periodLabel,
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -327,6 +347,7 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
       await AnalyticsService.printPdfReport(
         reports: reports,
         rowsPerPage: _docRowsPerPage,
+        periodLabel: _periodLabel,
       );
     } catch (e) {
       if (!mounted) return;
@@ -429,7 +450,10 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
           return const Center(child: CircularProgressIndicator());
         }
 
-        final reports = snapshot.data ?? [];
+        final allReports = snapshot.data ?? [];
+        final period = reportPeriodFilter.value;
+        final reports = period.apply(allReports);
+        final availableYears = availableReportYears(allReports);
         final total = reports.length;
         final inReview = reports.where((r) => r.status == 'In Review').length;
         final inProgress = reports
@@ -460,6 +484,16 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  // Date / Month Filter Bar
+                  ReportPeriodFilterBar(
+                    settings: settings,
+
+                    availableYears: availableYears,
+                    shownCount: total,
+                    allCount: allReports.length,
+                  ),
+                  const SizedBox(height: 16),
+
                   // Export Actions Bar
                   Card(
                     color: AppTheme.pupLightGold,
@@ -731,7 +765,9 @@ class _AnalyticsScreenState extends State<AnalyticsScreen> {
                   StreamBuilder<List<PerformanceSurvey>>(
                     stream: _reportService.getPerformanceSurveysStream(),
                     builder: (context, surveySnap) {
-                      final surveys = surveySnap.data ?? [];
+                      final surveys = (surveySnap.data ?? [])
+                          .where((s) => period.contains(s.timestamp))
+                          .toList();
                       final surveyCount = surveys.length;
                       double avgRating = 0;
                       int fastCount = 0;

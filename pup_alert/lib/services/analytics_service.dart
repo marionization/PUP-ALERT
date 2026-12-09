@@ -16,6 +16,7 @@ class AnalyticsService {
     required List<Report> reports,
     List<PerformanceSurvey> surveys = const [],
     int rowsPerPage = 10,
+    String periodLabel = 'All Time',
   }) async {
     final total = reports.length;
     final inReview = reports.where((r) => r.status == 'In Review').length;
@@ -48,6 +49,7 @@ class AnalyticsService {
     buffer.write('\uFEFF');
     buffer.writeln('PUP-ALERT CAMPUS SAFETY & FACILITIES ANALYTICS REPORT');
     buffer.writeln('Generated Date,$nowFormatted');
+    buffer.writeln('Report Period,${_escapeCsv(periodLabel)}');
     buffer.writeln(
       'Total Pages,$totalPages,Rows Per Page,$rowsPerPage,Total Reports,$total',
     );
@@ -118,6 +120,7 @@ class AnalyticsService {
     required List<Report> reports,
     List<PerformanceSurvey> surveys = const [],
     int rowsPerPage = 10,
+    String periodLabel = 'All Time',
   }) async {
     final pdf = pw.Document();
 
@@ -170,6 +173,14 @@ class AnalyticsService {
                     pw.Column(
                       crossAxisAlignment: pw.CrossAxisAlignment.end,
                       children: [
+                        pw.Text(
+                          'Period: $periodLabel',
+                          style: pw.TextStyle(
+                            fontSize: 9,
+                            fontWeight: pw.FontWeight.bold,
+                            color: const PdfColor.fromInt(0xFF800000),
+                          ),
+                        ),
                         pw.Text(
                           'Generated: $nowFormatted',
                           style: const pw.TextStyle(
