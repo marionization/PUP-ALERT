@@ -22,3 +22,4 @@ jobs:
           firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_PUP_ALERT_B9ECE }}
           projectId: pup-alert-b9ece
           entryPoint: ./pup_alert
+          channelId: live
