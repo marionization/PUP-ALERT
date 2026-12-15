@@ -429,6 +429,94 @@ class AIService {
     return 'image/jpeg';
   }
 
+  /// Known-good model used if the newest one can't be found or fails.
+  static const String _fallbackVisionModel = 'gemini-2.5-flash';
+  static String? _cachedVisionModel;
+
+  /// Picks the newest stable Gemini model this API key can use for
+  /// image + text (asks Google's ListModels API, cached for a day), so the
+  /// app upgrades itself when Google releases newer models.
+  static Future<String> _resolveVisionModel(String apiKey) async {
+    if (_cachedVisionModel != null) return _cachedVisionModel!;
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString('gemini_vision_model');
+    final savedAt = prefs.getInt('gemini_vision_model_at') ?? 0;
+    if (saved != null &&
+        DateTime.now().millisecondsSinceEpoch - savedAt <
+            const Duration(days: 1).inMilliseconds) {
+      return _cachedVisionModel = saved;
+    }
+
+    try {
+      final res = await http
+          .get(
+            Uri.parse(
+              'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=$apiKey',
+            ),
+          )
+          .timeout(const Duration(seconds: 10));
+      if (res.statusCode == 200) {
+        final models =
+            (jsonDecode(res.body) as Map<String, dynamic>)['models']
+                as List<dynamic>? ??
+            const [];
+        const excluded = [
+          'image', 'tts', 'audio', 'live', 'embedding', 'lite', 'nano',
+          'exp', 'preview', 'thinking', 'learnlm', 'gemma', 'robotics',
+          'computer-use', 'decision', 'native',
+        ];
+        String? best;
+        double bestScore = -1;
+        for (final m in models.whereType<Map<String, dynamic>>()) {
+          final name = (m['name']?.toString() ?? '').replaceFirst('models/', '');
+          final methods = (m['supportedGenerationMethods'] as List<dynamic>?)
+                  ?.map((e) => e.toString())
+                  .toList() ??
+              const [];
+          if (!name.startsWith('gemini-') ||
+              !methods.contains('generateContent') ||
+              excluded.any(name.contains) ||
+              RegExp(r'-\d{3}$').hasMatch(name)) {
+            continue;
+          }
+          final version =
+              double.tryParse(
+                RegExp(r'^gemini-(\d+(?:\.\d+)?)').firstMatch(name)?.group(1) ??
+                    '',
+              ) ??
+              0;
+          // Newest version wins; within a version prefer Flash (fast enough
+          // for a form) over Pro, and plain names over dated variants.
+          final score =
+              version * 100 +
+              (name.contains('flash') ? 2 : 0) +
+              (name.contains('pro') ? 1 : 0);
+          if (score > bestScore) {
+            bestScore = score;
+            best = name;
+          }
+        }
+        if (best != null) {
+          await prefs.setString('gemini_vision_model', best);
+          await prefs.setInt(
+            'gemini_vision_model_at',
+            DateTime.now().millisecondsSinceEpoch,
+          );
+          debugPrint('AI VISION: using model $best');
+          return _cachedVisionModel = best;
+        }
+      }
+    } catch (_) {}
+    return saved ?? _fallbackVisionModel;
+  }
+
+  static Future<void> _forgetVisionModel() async {
+    _cachedVisionModel = null;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('gemini_vision_model');
+    await prefs.remove('gemini_vision_model_at');
+  }
+
   /// Last Gemini error, shown to the student when the app has to fall back
   /// to the limited on-device check.
   static String? lastGeminiError;
@@ -472,13 +560,13 @@ suggestedCategory must be exactly one of: Facilities, Maintenance, Safety, Clean
 feedback: 1-2 friendly sentences for the student explaining what was found and, if something is missing, exactly what to retake.
 ''';
 
-      final uri = Uri.parse(
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey',
-      );
+      final model = await _resolveVisionModel(apiKey);
 
-      final response = await http
+      Future<http.Response> send(String m) => http
           .post(
-            uri,
+            Uri.parse(
+              'https://generativelanguage.googleapis.com/v1beta/models/$m:generateContent?key=$apiKey',
+            ),
             headers: {'Content-Type': 'application/json'},
             body: jsonEncode({
               'contents': [
@@ -537,6 +625,20 @@ feedback: 1-2 friendly sentences for the student explaining what was found and, 
             }),
           )
           .timeout(const Duration(seconds: 45));
+
+      var usedModel = model;
+      var response = await send(model);
+      // If the newest model rejects the request (retired, unsupported option,
+      // overloaded), retry once on the known-good model.
+      if (const [400, 404, 500, 503].contains(response.statusCode) &&
+          model != _fallbackVisionModel) {
+        debugPrint(
+          'AI VISION: $model failed (HTTP ${response.statusCode}), retrying with $_fallbackVisionModel',
+        );
+        await _forgetVisionModel();
+        usedModel = _fallbackVisionModel;
+        response = await send(usedModel);
+      }
 
       if (response.statusCode != 200) {
         lastGeminiError = 'Gemini HTTP ${response.statusCode}';
@@ -614,7 +716,7 @@ feedback: 1-2 friendly sentences for the student explaining what was found and, 
             ? suggestedCat
             : selectedCategory,
         feedback: feedback,
-        engineUsed: 'Gemini Vision AI',
+        engineUsed: 'Gemini Vision AI ($usedModel)',
       );
     } catch (e) {
       lastGeminiError = 'Gemini request failed: $e';

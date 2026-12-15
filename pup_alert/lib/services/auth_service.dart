@@ -260,6 +260,28 @@ class AuthService {
     }
   }
 
+  /// Sends Firebase's password reset email. For privacy, Firebase does not
+  /// reveal whether the address has an account, so success is reported either way.
+  Future<Map<String, dynamic>> sendPasswordReset(String email) async {
+    try {
+      await _auth.sendPasswordResetEmail(email: email.trim());
+      return {'success': true};
+    } on FirebaseAuthException catch (e) {
+      switch (e.code) {
+        case 'user-not-found':
+          return {'success': true};
+        case 'invalid-email':
+          return {'success': false, 'message': 'That email address is not valid.'};
+        case 'too-many-requests':
+          return {'success': false, 'message': 'Too many requests. Please wait a few minutes and try again.'};
+        default:
+          return {'success': false, 'message': e.message ?? 'Could not send the reset email.'};
+      }
+    } catch (e) {
+      return {'success': false, 'message': e.toString()};
+    }
+  }
+
   /// Sends Firebase's own verification email to the signed-in user.
   Future<Map<String, dynamic>> sendVerificationEmail() async {
     debugPrint('SEND VERIFY: user=${_auth.currentUser?.email}');
