@@ -58,6 +58,107 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
+  Future<void> _showForgotPasswordDialog() async {
+    final emailCtrl = TextEditingController(
+      text: _emailController.text.trim(),
+    );
+    bool sending = false;
+    String? error;
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          Future<void> submit() async {
+            final email = emailCtrl.text.trim();
+            if (email.isEmpty || !email.contains('@')) {
+              setDialogState(() => error = 'Enter the email you registered with.');
+              return;
+            }
+            setDialogState(() {
+              sending = true;
+              error = null;
+            });
+            final result = await _authService.sendPasswordReset(email);
+            if (!dialogContext.mounted) return;
+            if (result['success'] == true) {
+              Navigator.pop(dialogContext);
+              if (!mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    'If $email has a PUP ALERT account, a password reset link is on its way. Check your inbox and Junk folder.',
+                  ),
+                  backgroundColor: Colors.green.shade700,
+                  duration: const Duration(seconds: 6),
+                ),
+              );
+            } else {
+              setDialogState(() {
+                sending = false;
+                error = result['message']?.toString();
+              });
+            }
+          }
+
+          return AlertDialog(
+            title: const Text('Reset your password'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  "Enter your PUP email and we'll send you a link to set a new password.",
+                  style: TextStyle(fontSize: 13, color: Color(0xFF616161)),
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: emailCtrl,
+                  keyboardType: TextInputType.emailAddress,
+                  autofocus: true,
+                  enabled: !sending,
+                  onSubmitted: (_) => submit(),
+                  decoration: InputDecoration(
+                    labelText: 'Email',
+                    prefixIcon: const Icon(Icons.email_outlined),
+                    errorText: error,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: sending ? null : () => Navigator.pop(dialogContext),
+                child: const Text('Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: sending ? null : submit,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFFC62828),
+                  foregroundColor: Colors.white,
+                ),
+                child: sending
+                    ? const SizedBox(
+                        height: 18,
+                        width: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Text('Send reset link'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    emailCtrl.dispose();
+  }
+
   Future<void> _handleLogin() async {
     final email = _emailController.text.trim();
     final password = _passwordController.text.trim();
@@ -450,7 +551,32 @@ class _LoginScreenState extends State<LoginScreen> {
                             ),
                           ),
                         ),
-                        const SizedBox(height: 20),
+                        if (isStudent)
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: TextButton(
+                              onPressed: _isLoading
+                                  ? null
+                                  : _showForgotPasswordDialog,
+                              style: TextButton.styleFrom(
+                                foregroundColor: const Color(0xFFC62828),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 4,
+                                ),
+                              ),
+                              child: const Text(
+                                'Forgot password?',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          )
+                        else
+                          const SizedBox(height: 8),
+                        const SizedBox(height: 12),
 
                         // Sign In Button
                         SizedBox(
