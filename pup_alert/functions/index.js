@@ -3,6 +3,8 @@ const { defineSecret } = require("firebase-functions/params");
 const admin = require("firebase-admin");
 const nodemailer = require("nodemailer");
 const crypto = require("crypto");
+const { detectAi } = require("./ai_detect");
+const { checkPhoto } = require("./photo_check");
 
 admin.initializeApp();
 const db = admin.firestore();
@@ -75,3 +77,58 @@ exports.verifyEmailOtp = onCall(async (req) => {
   await ref.delete();
   return { verified: true };
 });
+
+const SIGHTENGINE_API_USER = defineSecret("SIGHTENGINE_API_USER");
+const SIGHTENGINE_API_SECRET = defineSecret("SIGHTENGINE_API_SECRET");
+
+exports.checkAiImage = onCall(
+  { secrets: [SIGHTENGINE_API_USER, SIGHTENGINE_API_SECRET], maxInstances: 5 },
+  async (req) => {
+    if (!req.auth) throw new HttpsError("unauthenticated", "Sign in first.");
+    const image = req.data?.image;
+    if (typeof image !== "string" || !image || image.length > 4 * 1024 * 1024) {
+      throw new HttpsError("invalid-argument", "Send a photo under 3 MB.");
+    }
+    try {
+      const score = await detectAi(
+        Buffer.from(image, "base64"),
+        SIGHTENGINE_API_USER.value(),
+        SIGHTENGINE_API_SECRET.value()
+      );
+      return { score };
+    } catch (e) {
+      console.error("checkAiImage:", e.message);
+      throw new HttpsError("unavailable", "AI check is unavailable.");
+    }
+  }
+);
+
+const GEMINI_API_KEY = defineSecret("GEMINI_API_KEY");
+
+exports.checkPhoto = onCall(
+  { secrets: [GEMINI_API_KEY], maxInstances: 5 },
+  async (req) => {
+    if (!req.auth) throw new HttpsError("unauthenticated", "Sign in first.");
+    const { image, mimeType } = req.data || {};
+    if (typeof image !== "string" || !image || image.length > 6 * 1024 * 1024 ||
+        !/^image\/(png|jpeg|webp|heic)$/.test(mimeType)) {
+      throw new HttpsError("invalid-argument", "Send a photo under 4 MB.");
+    }
+    const text = (value) => String(value || "").slice(0, 2000);
+    try {
+      return await checkPhoto(
+        {
+          image,
+          mimeType,
+          title: text(req.data.title),
+          category: text(req.data.category),
+          description: text(req.data.description),
+        },
+        GEMINI_API_KEY.value()
+      );
+    } catch (e) {
+      console.error("checkPhoto:", e.message);
+      throw new HttpsError("unavailable", "Photo check is unavailable.");
+    }
+  }
+);

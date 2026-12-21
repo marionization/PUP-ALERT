@@ -15,6 +15,7 @@ import '../reports/report_detail_screen.dart';
 import '../reports/submit_report_screen.dart';
 import '../settings/settings_screen.dart';
 import '../web/pup_web_portal.dart';
+import '../../widgets/ai_flag_badge.dart';
 import '../../widgets/report_image_view.dart';
 
 enum DrawerScreen {
@@ -1270,6 +1271,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 ),
               ),
 
+              if (isAdmin && report.aiFlagged) ...[
+                const SizedBox(height: 4),
+                const AiFlagBadge(label: 'Possible AI photo'),
+              ],
               // Media Thumbnail (if not hidden by hideMediaPreview setting)
               if (!_settings.hideMediaPreview && report.hasImage) ...[
                 const SizedBox(height: 10),
