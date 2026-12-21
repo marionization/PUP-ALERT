@@ -1,9 +1,8 @@
 import 'dart:convert';
 import 'dart:ui' as ui;
 
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
-import 'package:shared_preferences/shared_preferences.dart';
 
 class AIAnalysisResult {
   final String suggestedCategory;
@@ -42,24 +41,6 @@ class AIImageVerificationResult {
 }
 
 class AIService {
-  static const String _envGeminiApiKey = String.fromEnvironment(
-    'GEMINI_API_KEY',
-    defaultValue: '',
-  );
-
-  static Future<String> getGeminiApiKey() async {
-    if (_envGeminiApiKey.trim().isNotEmpty) {
-      return _envGeminiApiKey.trim();
-    }
-    final prefs = await SharedPreferences.getInstance();
-    return (prefs.getString('gemini_api_key') ?? '').trim();
-  }
-
-  static Future<void> setGeminiApiKey(String apiKey) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('gemini_api_key', apiKey.trim());
-  }
-
   // Official 5 PUP-ALERT incident categories
   static const List<String> categories = [
     'Facilities',
@@ -347,9 +328,8 @@ class AIService {
     'nonsense',
   ];
 
-  /// Verifies if an attached photo is acceptable and relevant to the incident report:
-  /// 1) Must belong to one of the 5 official categories (Facilities, Maintenance, Safety, Cleanliness, Equipment)
-  /// 2) Someone must be standing at the scene giving a thumbs up (👍)
+  /// Verifies that an attached photo shows a real campus problem under one of
+  /// the 5 official categories.
   static Future<AIImageVerificationResult> verifyIncidentImage({
     required Uint8List imageBytes,
     required String fileName,
@@ -357,20 +337,14 @@ class AIService {
     required String reportDescription,
     required String selectedCategory,
   }) async {
-    final apiKey = await getGeminiApiKey();
-    if (apiKey.isNotEmpty) {
-      final geminiResult = await _verifyWithGeminiVision(
-        apiKey: apiKey,
+    final geminiResult = await _verifyWithGeminiVision(
         imageBytes: imageBytes,
         fileName: fileName,
         reportTitle: reportTitle,
         reportDescription: reportDescription,
-        selectedCategory: selectedCategory,
-      );
-      if (geminiResult != null) {
-        return geminiResult;
-      }
-    }
+      selectedCategory: selectedCategory,
+    );
+    if (geminiResult != null) return geminiResult;
 
     final local = await _verifyWithOnDeviceVision(
       imageBytes: imageBytes,
@@ -380,11 +354,10 @@ class AIService {
       selectedCategory: selectedCategory,
     );
 
-    // The on-device check only looks at pixel colors and cannot reliably
-    // recognise a thumbs up, so tell the student how to get accurate results.
-    final note = apiKey.isEmpty
-        ? 'Limited offline check: add a Gemini API key in AI Vision Settings for accurate thumbs-up detection.'
-        : 'Gemini Vision was unavailable (${lastGeminiError ?? 'unknown error'}), so a limited offline check was used. Tap re-verify to try again.';
+    // The offline check only looks at pixel colors, so it cannot tell whether
+    // a real problem is shown.
+    const note =
+        'The AI check was unavailable, so a limited offline check was used. It cannot confirm that a problem is shown. Tap re-verify to try again.';
     return AIImageVerificationResult(
       isAcceptable: local.isAcceptable,
       needsMoreContext: local.needsMoreContext,
@@ -429,289 +402,58 @@ class AIService {
     return 'image/jpeg';
   }
 
-  /// Known-good model used if the newest one can't be found or fails.
-  static const String _fallbackVisionModel = 'gemini-2.5-flash';
-  static String? _cachedVisionModel;
-
-  /// Picks the newest stable Gemini model this API key can use for
-  /// image + text (asks Google's ListModels API, cached for a day), so the
-  /// app upgrades itself when Google releases newer models.
-  static Future<String> _resolveVisionModel(String apiKey) async {
-    if (_cachedVisionModel != null) return _cachedVisionModel!;
-    final prefs = await SharedPreferences.getInstance();
-    final saved = prefs.getString('gemini_vision_model');
-    final savedAt = prefs.getInt('gemini_vision_model_at') ?? 0;
-    if (saved != null &&
-        DateTime.now().millisecondsSinceEpoch - savedAt <
-            const Duration(days: 1).inMilliseconds) {
-      return _cachedVisionModel = saved;
-    }
-
-    try {
-      final res = await http
-          .get(
-            Uri.parse(
-              'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=$apiKey',
-            ),
-          )
-          .timeout(const Duration(seconds: 10));
-      if (res.statusCode == 200) {
-        final models =
-            (jsonDecode(res.body) as Map<String, dynamic>)['models']
-                as List<dynamic>? ??
-            const [];
-        const excluded = [
-          'image', 'tts', 'audio', 'live', 'embedding', 'lite', 'nano',
-          'exp', 'preview', 'thinking', 'learnlm', 'gemma', 'robotics',
-          'computer-use', 'decision', 'native',
-        ];
-        String? best;
-        double bestScore = -1;
-        for (final m in models.whereType<Map<String, dynamic>>()) {
-          final name = (m['name']?.toString() ?? '').replaceFirst('models/', '');
-          final methods = (m['supportedGenerationMethods'] as List<dynamic>?)
-                  ?.map((e) => e.toString())
-                  .toList() ??
-              const [];
-          if (!name.startsWith('gemini-') ||
-              !methods.contains('generateContent') ||
-              excluded.any(name.contains) ||
-              RegExp(r'-\d{3}$').hasMatch(name)) {
-            continue;
-          }
-          final version =
-              double.tryParse(
-                RegExp(r'^gemini-(\d+(?:\.\d+)?)').firstMatch(name)?.group(1) ??
-                    '',
-              ) ??
-              0;
-          // Newest version wins; within a version prefer Flash (fast enough
-          // for a form) over Pro, and plain names over dated variants.
-          final score =
-              version * 100 +
-              (name.contains('flash') ? 2 : 0) +
-              (name.contains('pro') ? 1 : 0);
-          if (score > bestScore) {
-            bestScore = score;
-            best = name;
-          }
-        }
-        if (best != null) {
-          await prefs.setString('gemini_vision_model', best);
-          await prefs.setInt(
-            'gemini_vision_model_at',
-            DateTime.now().millisecondsSinceEpoch,
-          );
-          debugPrint('AI VISION: using model $best');
-          return _cachedVisionModel = best;
-        }
-      }
-    } catch (_) {}
-    return saved ?? _fallbackVisionModel;
-  }
-
-  static Future<void> _forgetVisionModel() async {
-    _cachedVisionModel = null;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('gemini_vision_model');
-    await prefs.remove('gemini_vision_model_at');
-  }
-
-  /// Last Gemini error, shown to the student when the app has to fall back
-  /// to the limited on-device check.
-  static String? lastGeminiError;
-
   static Future<AIImageVerificationResult?> _verifyWithGeminiVision({
-    required String apiKey,
     required Uint8List imageBytes,
     required String fileName,
     required String reportTitle,
     required String reportDescription,
     required String selectedCategory,
   }) async {
-    lastGeminiError = null;
     try {
       final prepared = await _prepareImageForVision(imageBytes);
       final mimeType = prepared != null ? 'image/png' : _guessMimeType(fileName);
       final base64Image = base64Encode(prepared ?? imageBytes);
 
-      final prompt = '''
-You verify photos attached to campus incident reports for PUP-ALERT (Polytechnic University of the Philippines).
-
-Report details:
-- Title: "${reportTitle.trim()}"
-- Selected category: "${selectedCategory.trim()}"
-- Description: "${reportDescription.trim()}"
-
-Look at the photo carefully and answer each field honestly. Fill in the description fields first, then decide.
-
-THUMBS-UP CHECK (most important):
-- A thumbs up is a hand closed into a fist with the THUMB extended and pointing UPWARD (👍).
-- Inspect EVERY hand in the image, including small, distant, blurry, partly cut-off or off-center hands, and the photographer's own hand held in front of the camera.
-- Either hand counts. Left or right counts. The thumb may be tilted up to about 45 degrees from vertical.
-- It is NOT a thumbs up if: the thumb points down or sideways, the hand is open/waving, it is a peace sign, a fist without an extended thumb, or a pointing finger.
-- If a thumbs up is clearly visible anywhere in the photo, set thumbsUpVisible to true even if the person's face or full body is not shown.
-
-INCIDENT CHECK:
-- showsCampusIssue is true if the photo shows a real physical place or object with an issue that could fall under Facilities, Maintenance, Safety, Cleanliness, or Equipment (e.g. broken furniture, leaks, trash, damaged walls/floors, broken devices, hazards). Be reasonable: a hallway, classroom or restroom with a visible problem counts.
-- isInappropriate is true for memes, cartoons/anime, screenshots, video games, pets, food, blank/black frames, or explicit content.
-
-suggestedCategory must be exactly one of: Facilities, Maintenance, Safety, Cleanliness, Equipment.
-feedback: 1-2 friendly sentences for the student explaining what was found and, if something is missing, exactly what to retake.
-''';
-
-      final model = await _resolveVisionModel(apiKey);
-
-      Future<http.Response> send(String m) => http
-          .post(
-            Uri.parse(
-              'https://generativelanguage.googleapis.com/v1beta/models/$m:generateContent?key=$apiKey',
-            ),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'contents': [
-                {
-                  'parts': [
-                    {
-                      'inline_data': {'mime_type': mimeType, 'data': base64Image},
-                    },
-                    {'text': prompt},
-                  ],
-                },
-              ],
-              'generationConfig': {
-                'temperature': 0.0,
-                'responseMimeType': 'application/json',
-                'responseSchema': {
-                  'type': 'OBJECT',
-                  'properties': {
-                    'sceneDescription': {'type': 'STRING'},
-                    'handsDescription': {'type': 'STRING'},
-                    'personVisible': {'type': 'BOOLEAN'},
-                    'thumbsUpVisible': {'type': 'BOOLEAN'},
-                    'thumbsUpConfidence': {'type': 'NUMBER'},
-                    'showsCampusIssue': {'type': 'BOOLEAN'},
-                    'isInappropriate': {'type': 'BOOLEAN'},
-                    'suggestedCategory': {
-                      'type': 'STRING',
-                      'enum': categories,
-                    },
-                    'feedback': {'type': 'STRING'},
-                  },
-                  'required': [
-                    'sceneDescription',
-                    'handsDescription',
-                    'personVisible',
-                    'thumbsUpVisible',
-                    'thumbsUpConfidence',
-                    'showsCampusIssue',
-                    'isInappropriate',
-                    'suggestedCategory',
-                    'feedback',
-                  ],
-                  'propertyOrdering': [
-                    'sceneDescription',
-                    'handsDescription',
-                    'personVisible',
-                    'thumbsUpVisible',
-                    'thumbsUpConfidence',
-                    'showsCampusIssue',
-                    'isInappropriate',
-                    'suggestedCategory',
-                    'feedback',
-                  ],
-                },
-              },
-            }),
+      final response = await FirebaseFunctions.instance
+          .httpsCallable(
+            'checkPhoto',
+            options: HttpsCallableOptions(timeout: const Duration(seconds: 45)),
           )
-          .timeout(const Duration(seconds: 45));
-
-      var usedModel = model;
-      var response = await send(model);
-      // If the newest model rejects the request (retired, unsupported option,
-      // overloaded), retry once on the known-good model.
-      if (const [400, 404, 500, 503].contains(response.statusCode) &&
-          model != _fallbackVisionModel) {
-        debugPrint(
-          'AI VISION: $model failed (HTTP ${response.statusCode}), retrying with $_fallbackVisionModel',
-        );
-        await _forgetVisionModel();
-        usedModel = _fallbackVisionModel;
-        response = await send(usedModel);
-      }
-
-      if (response.statusCode != 200) {
-        lastGeminiError = 'Gemini HTTP ${response.statusCode}';
-        try {
-          final err = jsonDecode(response.body) as Map<String, dynamic>;
-          final msg = (err['error'] as Map<String, dynamic>?)?['message'];
-          if (msg != null) lastGeminiError = '$lastGeminiError: $msg';
-        } catch (_) {}
-        debugPrint('AI VISION: $lastGeminiError');
-        return null;
-      }
-
-      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
-      final candidates = decoded['candidates'] as List<dynamic>?;
-      if (candidates == null || candidates.isEmpty) {
-        lastGeminiError = 'Gemini returned no answer (the photo may have been blocked).';
-        debugPrint('AI VISION: ${response.body}');
-        return null;
-      }
-      final parts =
-          (candidates.first['content'] as Map<String, dynamic>?)?['parts']
-              as List<dynamic>? ??
-          const [];
-      final rawText = parts
-          .whereType<Map<String, dynamic>>()
-          .where((p) => p['thought'] != true && p['text'] != null)
-          .map((p) => p['text'].toString())
-          .join()
-          .replaceAll('```json', '')
-          .replaceAll('```', '')
-          .trim();
-      if (rawText.isEmpty) {
-        lastGeminiError = 'Gemini returned an empty answer.';
-        return null;
-      }
-
-      final r = jsonDecode(rawText) as Map<String, dynamic>;
+          .call({
+            'image': base64Image,
+            'mimeType': mimeType,
+            'title': reportTitle.trim(),
+            'category': selectedCategory.trim(),
+            'description': reportDescription.trim(),
+          });
+      final data = response.data as Map;
+      final usedModel = data['model']?.toString() ?? 'Gemini';
+      final r = Map<String, dynamic>.from(data['result'] as Map);
       debugPrint('AI VISION: $r');
 
-      final thumbsConf =
-          ((r['thumbsUpConfidence'] as num?)?.toDouble() ?? 0).clamp(0.0, 1.0);
-      final thumbsUp = r['thumbsUpVisible'] == true && thumbsConf >= 0.5;
       final showsIssue = r['showsCampusIssue'] == true;
       final inappropriate = r['isInappropriate'] == true;
-      final isAcceptable = thumbsUp && showsIssue && !inappropriate;
+      final isAcceptable = showsIssue && !inappropriate;
 
       final suggestedCat = r['suggestedCategory']?.toString() ?? selectedCategory;
       final scene = r['sceneDescription']?.toString() ?? '';
-      final hands = r['handsDescription']?.toString() ?? '';
 
       String feedback = r['feedback']?.toString().trim() ?? '';
       if (feedback.isEmpty) {
         if (inappropriate) {
           feedback = 'Rejected: This does not look like a real campus incident photo.';
-        } else if (!thumbsUp) {
-          feedback =
-              'Rejected: No clear thumbs up (👍) was found. Retake the photo with someone (or your own hand) giving a clear thumbs up at the incident.';
         } else if (!showsIssue) {
           feedback =
-              'Rejected: Thumbs up found, but the campus issue is not visible. Retake the photo so the problem is in the frame.';
+              'Rejected: No campus problem is visible. Retake the photo so the problem is in the frame.';
         } else {
-          feedback = 'Verified: Thumbs up (👍) and the campus issue are both visible.';
+          feedback = 'Verified: A campus problem is visible.';
         }
       }
 
       return AIImageVerificationResult(
         isAcceptable: isAcceptable,
-        confidence: isAcceptable ? thumbsConf : (1 - thumbsConf).clamp(0.6, 1.0),
-        detectedSubject: [
-          if (scene.isNotEmpty) scene,
-          if (hands.isNotEmpty) 'Hands: $hands',
-          'Thumbs up: ${thumbsUp ? 'yes' : 'no'} (${(thumbsConf * 100).round()}%)',
-        ].join(' • '),
+        confidence: 0.9,
+        detectedSubject: scene.isNotEmpty ? scene : 'Campus photo',
         suggestedCategory: categories.contains(suggestedCat)
             ? suggestedCat
             : selectedCategory,
@@ -719,8 +461,7 @@ feedback: 1-2 friendly sentences for the student explaining what was found and, 
         engineUsed: 'Gemini Vision AI ($usedModel)',
       );
     } catch (e) {
-      lastGeminiError = 'Gemini request failed: $e';
-      debugPrint('AI VISION: $lastGeminiError');
+      debugPrint('AI VISION unavailable: $e');
       return null;
     }
   }
@@ -764,9 +505,7 @@ feedback: 1-2 friendly sentences for the student explaining what was found and, 
       }
     }
 
-    // 2. Decode image and inspect pixel grid for:
-    //    - Campus scene lighting & structural edges
-    //    - Person standing + separated Thumbs-Up (👍) hand gesture cluster
+    // 2. Decode image and inspect pixel grid for lighting and detail
     int width = 0;
     int height = 0;
     double avgLuminance = 128.0;
@@ -774,13 +513,6 @@ feedback: 1-2 friendly sentences for the student explaining what was found and, 
     double brightRatio = 0.0;
     double colorStdDev = 40.0;
     double edgeStrength = 25.0;
-    double skinToneRatio = 0.0;
-    double centerSkinRatio = 0.0;
-    int maxRowContinuousSkinWidth = 0;
-    int rowsWithSeparatedSkinClusters = 0;
-    int narrowThumbLikeSkinRows = 0;
-    double backgroundEdgeStrength = 0.0;
-
     try {
       final codec = await ui.instantiateImageCodec(
         imageBytes,
@@ -799,73 +531,24 @@ feedback: 1-2 friendly sentences for the student explaining what was found and, 
       if (byteData != null) {
         final pixels = byteData.buffer.asUint8List();
         final totalPixels = (pixels.length ~/ 4).clamp(1, 100000);
-        final skinGrid = List<bool>.filled(totalPixels, false);
 
         double sumLum = 0;
         double sumLumSq = 0;
         int darkCount = 0;
         int brightCount = 0;
-        int skinCount = 0;
-        int centerSkinCount = 0;
-        int centerPixelsCount = 0;
         double edgeAccum = 0;
         int edgeSamples = 0;
-        double bgEdgeAccum = 0;
-        int bgEdgeSamples = 0;
-
         for (int i = 0; i < pixels.length; i += 4) {
-          final pIdx = i ~/ 4;
-          final px = width > 0 ? (pIdx % width) : 0;
-          final py = width > 0 ? (pIdx ~/ width) : 0;
-
           final r = pixels[i];
           final g = pixels[i + 1];
           final b = pixels[i + 2];
 
           final lum = 0.299 * r + 0.587 * g + 0.114 * b;
-          final cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b;
-          final cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-
           sumLum += lum;
           sumLumSq += lum * lum;
 
           if (lum < 26) darkCount++;
           if (lum > 242) brightCount++;
-
-          // YCbCr + RGB human skin detection (face & thumbs-up hand, excluding beige walls)
-          final isSkinPixel =
-              lum >= 38 &&
-              lum <= 215 &&
-              r > g &&
-              r > b &&
-              (r - g) >= 11 &&
-              (r - b) >= 16 &&
-              cb >= 75 &&
-              cb <= 133 &&
-              cr >= 132 &&
-              cr <= 182;
-
-          if (isSkinPixel) {
-            skinCount++;
-            if (pIdx < skinGrid.length) {
-              skinGrid[pIdx] = true;
-            }
-          }
-
-          final inCenterZone =
-              width >= 16 &&
-              height >= 16 &&
-              px >= (width * 0.22) &&
-              px <= (width * 0.78) &&
-              py >= (height * 0.18) &&
-              py <= (height * 0.85);
-
-          if (inCenterZone) {
-            centerPixelsCount++;
-            if (isSkinPixel) {
-              centerSkinCount++;
-            }
-          }
 
           if (i >= 4) {
             final prevR = pixels[i - 4];
@@ -876,59 +559,6 @@ feedback: 1-2 friendly sentences for the student explaining what was found and, 
                 3.0;
             edgeAccum += diff;
             edgeSamples++;
-            if (!isSkinPixel) {
-              bgEdgeAccum += diff;
-              bgEdgeSamples++;
-            }
-          }
-        }
-
-        // Analyze horizontal scanlines of skinGrid for:
-        // 1) maxRowContinuousSkinWidth (detects oversized close-up selfie face)
-        // 2) rowsWithSeparatedSkinClusters (detects standing person + separate raised thumbs-up hand)
-        // 3) narrowThumbLikeSkinRows (detects narrow raised thumb/hand segment width 2..11 px)
-        if (width > 0 && height > 0) {
-          for (int y = 2; y < height - 2; y++) {
-            int clustersInRow = 0;
-            int currentRun = 0;
-            int gapSinceLastCluster = 999;
-
-            for (int x = 0; x < width; x++) {
-              final idx = y * width + x;
-              final isSkin = idx < skinGrid.length && skinGrid[idx];
-              if (isSkin) {
-                currentRun++;
-              } else {
-                if (currentRun >= 2) {
-                  if (currentRun > maxRowContinuousSkinWidth) {
-                    maxRowContinuousSkinWidth = currentRun;
-                  }
-                  if (currentRun >= 2 && currentRun <= 11) {
-                    narrowThumbLikeSkinRows++;
-                  }
-                  if (clustersInRow == 0 || gapSinceLastCluster >= 3) {
-                    clustersInRow++;
-                  }
-                  gapSinceLastCluster = 0;
-                }
-                currentRun = 0;
-                gapSinceLastCluster++;
-              }
-            }
-            if (currentRun >= 2) {
-              if (currentRun > maxRowContinuousSkinWidth) {
-                maxRowContinuousSkinWidth = currentRun;
-              }
-              if (currentRun >= 2 && currentRun <= 11) {
-                narrowThumbLikeSkinRows++;
-              }
-              if (clustersInRow == 0 || gapSinceLastCluster >= 3) {
-                clustersInRow++;
-              }
-            }
-            if (clustersInRow >= 2) {
-              rowsWithSeparatedSkinClusters++;
-            }
           }
         }
 
@@ -938,14 +568,7 @@ feedback: 1-2 friendly sentences for the student explaining what was found and, 
         colorStdDev = variance > 0 ? _sqrt(variance) : 0.0;
         darkRatio = darkCount / totalPixels;
         brightRatio = brightCount / totalPixels;
-        skinToneRatio = skinCount / totalPixels;
-        if (centerPixelsCount > 0) {
-          centerSkinRatio = centerSkinCount / centerPixelsCount;
-        }
         edgeStrength = edgeSamples > 0 ? (edgeAccum / edgeSamples) : 0.0;
-        backgroundEdgeStrength = bgEdgeSamples > 0
-            ? (bgEdgeAccum / bgEdgeSamples)
-            : edgeStrength;
       }
     } catch (_) {
       return AIImageVerificationResult(
@@ -967,7 +590,7 @@ feedback: 1-2 friendly sentences for the student explaining what was found and, 
         detectedSubject: 'Low-resolution icon / sticker',
         suggestedCategory: selectedCategory,
         feedback:
-            'Rejected: Image resolution is too small or appears to be an icon/sticker. Please upload a real photo of the campus incident with someone standing and giving a thumbs up (👍).',
+            'Rejected: Image resolution is too small or appears to be an icon/sticker. Please upload a real photo of the campus incident.',
         engineUsed: 'PUP-ALERT Vision AI',
       );
     }
@@ -980,7 +603,7 @@ feedback: 1-2 friendly sentences for the student explaining what was found and, 
         detectedSubject: 'Dark / covered camera frame',
         suggestedCategory: selectedCategory,
         feedback:
-            'Rejected: The photo is almost completely black or the camera lens was covered. Please take a clear, well-lit photo showing the incident and someone standing with a thumbs up (👍).',
+            'Rejected: The photo is almost completely black or the camera lens was covered. Please take a clear, well-lit photo showing the incident.',
         engineUsed: 'PUP-ALERT Vision AI',
       );
     }
@@ -993,7 +616,7 @@ feedback: 1-2 friendly sentences for the student explaining what was found and, 
         detectedSubject: 'Blank / overexposed white image',
         suggestedCategory: selectedCategory,
         feedback:
-            'Rejected: The image appears blank or washed out. Please upload a clear photo showing the campus issue and someone standing with a thumbs up (👍).',
+            'Rejected: The image appears blank or washed out. Please upload a clear photo showing the campus issue.',
         engineUsed: 'PUP-ALERT Vision AI',
       );
     }
@@ -1011,48 +634,17 @@ feedback: 1-2 friendly sentences for the student explaining what was found and, 
       );
     }
 
-    // 7. REQUIREMENT: Must have a person standing with a Thumbs Up (👍) in the photo!
-    if (skinToneRatio < 0.014 || narrowThumbLikeSkinRows < 3) {
-      return AIImageVerificationResult(
-        isAcceptable: false,
-        confidence: 0.93,
-        detectedSubject: 'No person standing with thumbs-up (👍) detected',
-        suggestedCategory: selectedCategory,
-        feedback:
-            'Rejected: Requirement not met — Someone must be standing at the incident scene giving a thumbs up (👍) in the photo to verify the report.',
-        engineUsed: 'PUP-ALERT Vision AI',
-      );
-    }
-
-    // 8. Reject close-up face-only selfies / webcam headshots where the person is NOT standing back at a campus incident scene with a thumbs up
-    if (centerSkinRatio >= 0.21 ||
-        skinToneRatio >= 0.25 ||
-        maxRowContinuousSkinWidth >= 19 ||
-        (rowsWithSeparatedSkinClusters < 2 && centerSkinRatio >= 0.14) ||
-        backgroundEdgeStrength < 7.5) {
-      return AIImageVerificationResult(
-        isAcceptable: false,
-        confidence: 0.94,
-        detectedSubject:
-            'Close-up face selfie / no standing thumbs-up (👍) scene detected',
-        suggestedCategory: selectedCategory,
-        feedback:
-            'Rejected: Close-up face selfie or portrait without a clear standing thumbs-up (👍) pose at the campus incident scene. Please step back so the photo shows someone standing by the $selectedCategory issue giving a thumbs up (👍).',
-        engineUsed: 'PUP-ALERT Vision AI',
-      );
-    }
-
-    // 9. Check Report Title, Description, and Category match (Facilities, Maintenance, Safety, Cleanliness, Equipment)
+    // 7. Check Report Title, Description, and Category match (Facilities, Maintenance, Safety, Cleanliness, Equipment)
     if (reportTitle.trim().length < 3 && reportDescription.trim().length < 5) {
       return AIImageVerificationResult(
         isAcceptable: true,
         needsMoreContext: true,
         confidence: 0.80,
         detectedSubject:
-            'Person standing with thumbs-up (👍) detected (awaiting Title & Description)',
+            'Usable photo (awaiting Title & Description)',
         suggestedCategory: selectedCategory,
         feedback:
-            'Thumbs-up (👍) standing pose detected! Please fill in the Report Title and Description under "$selectedCategory" to complete verification.',
+            'Photo received. Please fill in the Report Title and Description under "$selectedCategory" to complete verification.',
         engineUsed: 'PUP-ALERT Vision AI',
       );
     }
@@ -1106,10 +698,10 @@ feedback: 1-2 friendly sentences for the student explaining what was found and, 
         0.98,
       ),
       detectedSubject:
-          'Person standing with thumbs-up (👍) at $selectedCategory scene',
+          'Photo of a $selectedCategory report',
       suggestedCategory: selectedCategory,
       feedback:
-          'Verified: Someone standing with a thumbs up (👍) was detected at the scene, and the report matches the "$selectedCategory" category (${textAnalysis.detectedKeywords.take(3).join(", ")}).',
+          'Photo accepted, and the report matches the "$selectedCategory" category (${textAnalysis.detectedKeywords.take(3).join(", ")}).',
       engineUsed: 'PUP-ALERT Vision AI',
     );
   }

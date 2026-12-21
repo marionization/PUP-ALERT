@@ -9,7 +9,9 @@ import 'package:speech_to_text/speech_to_text.dart' as stt;
 
 import '../../models/accessibility_settings.dart';
 import '../../models/report_model.dart';
+import '../../services/ai_image_detector.dart';
 import '../../services/ai_service.dart';
+import '../../widgets/ai_flag_badge.dart';
 import '../../services/auth_service.dart';
 import '../../services/report_service.dart';
 import 'report_detail_screen.dart';
@@ -43,6 +45,7 @@ class _SubmitReportScreenState extends State<SubmitReportScreen> {
   bool _hasDraftRestored = false;
   bool _isListening = false;
   XFile? _selectedMedia;
+  Future<double?>? _aiCheck;
   String _mediaType = ''; // "image" or "video"
   bool _isVerifyingImage = false;
   AIImageVerificationResult? _imageVerification;
@@ -213,69 +216,6 @@ class _SubmitReportScreenState extends State<SubmitReportScreen> {
     }
   }
 
-  void _showConfigureGeminiKeyDialog() async {
-    final existingKey = await AIService.getGeminiApiKey();
-    final keyCtrl = TextEditingController(text: existingKey);
-    if (!mounted) return;
-
-    showDialog(
-      context: context,
-      builder: (ctx) {
-        return AlertDialog(
-          title: const Row(
-            children: [
-              Icon(Icons.auto_awesome, color: Color(0xFFC62828)),
-              SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'Gemini Vision AI Key (Optional)',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                ),
-              ),
-            ],
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'PUP-ALERT includes built-in On-Device Vision AI to block dark, blank, selfie, meme, and nonsense photos.\n\n'
-                'To enable cloud Gemini Multimodal Vision (gemini-2.5-flash) for deep object & scene recognition, paste a Google AI Studio Gemini API Key below:',
-                style: TextStyle(fontSize: 12, height: 1.4),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: keyCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Gemini API Key',
-                  hintText: 'AIzaSy...',
-                  border: OutlineInputBorder(),
-                  isDense: true,
-                ),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Cancel'),
-            ),
-            ElevatedButton(
-              onPressed: () async {
-                await AIService.setGeminiApiKey(keyCtrl.text);
-                if (ctx.mounted) Navigator.pop(ctx);
-                if (_selectedMedia != null && _mediaType == 'image') {
-                  _verifySelectedPhoto();
-                }
-              },
-              child: const Text('Save & Verify'),
-            ),
-          ],
-        );
-      },
-    );
-  }
-
   // Feature 4: Live Duplicate Incident Detection (scoped to current student's reports)
   Future<void> _checkDuplicateReport() async {
     final locQuery = _locationController.text.trim().toLowerCase();
@@ -372,6 +312,9 @@ class _SubmitReportScreenState extends State<SubmitReportScreen> {
           _selectedMedia = picked;
           _mediaType = isVideo ? 'video' : 'image';
           _imageVerification = null;
+          _aiCheck = isVideo
+              ? null
+              : picked.readAsBytes().then(AiImageDetector.score);
         });
         if (!isVideo) {
           await _verifySelectedPhoto();
@@ -421,6 +364,9 @@ class _SubmitReportScreenState extends State<SubmitReportScreen> {
     setState(() => _isLoading = true);
 
     try {
+      final aiScore = _selectedMedia != null && _mediaType == 'image'
+          ? await _aiCheck
+          : null;
       final session = await _authService.getCurrentSession();
       final effectiveUid = _authService.currentUser?.uid ??
           (_reporterUid.isNotEmpty ? _reporterUid : (session['uid'] ?? ''));
@@ -441,6 +387,7 @@ class _SubmitReportScreenState extends State<SubmitReportScreen> {
         reporterName: effectiveName,
         reporterUid: effectiveUid,
         reporterStudentId: effectiveStudentId,
+        aiScore: aiScore,
       );
 
       // Clear draft on successful submission
@@ -1049,30 +996,6 @@ class _SubmitReportScreenState extends State<SubmitReportScreen> {
                         color: primaryTextColor,
                       ),
                     ),
-                    TextButton.icon(
-                      onPressed: _showConfigureGeminiKeyDialog,
-                      icon: Icon(
-                        Icons.auto_awesome,
-                        size: 14,
-                        color: accentColor,
-                      ),
-                      label: Text(
-                        'AI Vision Settings',
-                        style: TextStyle(
-                          fontSize: smallSize - 1,
-                          fontWeight: FontWeight.bold,
-                          color: accentColor,
-                        ),
-                      ),
-                      style: TextButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        minimumSize: Size.zero,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      ),
-                    ),
                   ],
                 ),
                 const SizedBox(height: 6),
@@ -1090,14 +1013,14 @@ class _SubmitReportScreenState extends State<SubmitReportScreen> {
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text('👍', style: TextStyle(fontSize: 18)),
+                      const Text('📷', style: TextStyle(fontSize: 18)),
                       const SizedBox(width: 8),
                       Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              'AI Photo Verification Requirements:',
+                              'AI Photo Verification Requirement:',
                               style: TextStyle(
                                 fontSize: smallSize,
                                 fontWeight: FontWeight.bold,
@@ -1108,8 +1031,7 @@ class _SubmitReportScreenState extends State<SubmitReportScreen> {
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              '1. Must belong to and show a real campus issue under Facilities, Maintenance, Safety, Cleanliness, or Equipment.\n'
-                              '2. Someone must be standing at the incident scene giving a Thumbs Up (👍) in the photo.',
+                              'The photo must show a real campus issue under Facilities, Maintenance, Safety, Cleanliness, or Equipment.',
                               style: TextStyle(
                                 fontSize: smallSize - 1,
                                 height: 1.35,
@@ -1459,6 +1381,21 @@ class _SubmitReportScreenState extends State<SubmitReportScreen> {
                     ),
                   ),
                 ],
+                if (_selectedMedia != null && _mediaType == 'image')
+                  FutureBuilder<double?>(
+                    future: _aiCheck,
+                    builder: (context, snapshot) =>
+                        snapshot.connectionState == ConnectionState.done &&
+                            Report.isAiScoreFlagged(snapshot.data)
+                        ? const Padding(
+                            padding: EdgeInsets.only(top: 8),
+                            child: AiFlagBadge(
+                              label:
+                                  'This photo may be AI-generated. You can still submit; an admin will review it.',
+                            ),
+                          )
+                        : const SizedBox.shrink(),
+                  ),
                 const SizedBox(height: 18),
 
                 if (_selectedMedia != null &&

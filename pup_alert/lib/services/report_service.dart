@@ -59,6 +59,7 @@ class ReportService {
     required String reporterName,
     required String reporterUid,
     required String reporterStudentId,
+    double? aiScore,
   }) async {
     String mediaUrl = '';
     String base64Fallback = '';
@@ -128,6 +129,7 @@ class ReportService {
       'isAnonymous': isAnonymous,
       'reporterUid': reporterUid,
       'reporterStudentId': isAnonymous ? '' : reporterStudentId,
+      'aiScore': aiScore,
     };
 
     await docRef.set(reportData);

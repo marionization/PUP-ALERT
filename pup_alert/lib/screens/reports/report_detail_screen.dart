@@ -7,6 +7,7 @@ import '../../models/survey_model.dart';
 import '../../services/auth_service.dart';
 import '../../services/report_service.dart';
 import '../../theme/app_theme.dart';
+import '../../widgets/ai_flag_badge.dart';
 import '../../widgets/report_image_view.dart';
 
 class ReportDetailScreen extends StatefulWidget {
@@ -601,6 +602,14 @@ class _ReportDetailScreenState extends State<ReportDetailScreen> {
                   ],
                 ),
                 const SizedBox(height: 12),
+
+                if (isAdmin && widget.report.aiFlagged) ...[
+                  AiFlagBadge(
+                    label:
+                        'Photo may be AI-generated (score ${(widget.report.aiScore! * 100).round()}%). Verify before acting.',
+                  ),
+                  const SizedBox(height: 12),
+                ],
 
                 // Location info
                 Card(

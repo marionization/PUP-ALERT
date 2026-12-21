@@ -19,6 +19,13 @@ class Report {
   final String reporterUid;
   final String reporterStudentId;
 
+  /// Likelihood (0 to 1) that the photo is AI-generated; null if not checked.
+  final double? aiScore;
+
+  bool get aiFlagged => isAiScoreFlagged(aiScore);
+
+  static bool isAiScoreFlagged(double? score) => score != null && score >= 0.5;
+
   /// Returns true if the report has an attached photo/video URL or base64 data
   bool get hasImage {
     final effective = mediaUrl.trim().isNotEmpty
@@ -64,6 +71,7 @@ class Report {
     this.isAnonymous = false,
     this.reporterUid = '',
     this.reporterStudentId = '',
+    this.aiScore,
   });
 
   factory Report.fromDoc(DocumentSnapshot doc) {
@@ -129,6 +137,9 @@ class Report {
       isAnonymous: parsedAnon,
       reporterUid: data['reporterUid']?.toString() ?? '',
       reporterStudentId: data['reporterStudentId']?.toString() ?? '',
+      aiScore: data['aiScore'] is num
+          ? (data['aiScore'] as num).toDouble()
+          : null,
     );
   }
 
@@ -156,6 +167,7 @@ class Report {
       'isAnonymous': isAnonymous,
       'reporterUid': reporterUid,
       'reporterStudentId': reporterStudentId,
+      'aiScore': aiScore,
     };
   }
 
@@ -177,6 +189,7 @@ class Report {
     bool? isAnonymous,
     String? reporterUid,
     String? reporterStudentId,
+    double? aiScore,
   }) {
     return Report(
       id: id ?? this.id,
@@ -196,6 +209,7 @@ class Report {
       isAnonymous: isAnonymous ?? this.isAnonymous,
       reporterUid: reporterUid ?? this.reporterUid,
       reporterStudentId: reporterStudentId ?? this.reporterStudentId,
+      aiScore: aiScore ?? this.aiScore,
     );
   }
 }

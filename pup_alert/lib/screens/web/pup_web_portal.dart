@@ -12,6 +12,7 @@ import '../polls/polls_screen.dart';
 import '../reports/report_detail_screen.dart';
 import '../reports/submit_report_screen.dart';
 import '../settings/settings_screen.dart';
+import '../../widgets/ai_flag_badge.dart';
 import '../../widgets/report_image_view.dart';
 
 class PupWebPortal extends StatefulWidget {
@@ -2388,6 +2389,10 @@ class _PupWebPortalState extends State<PupWebPortal> {
                       ],
                     ],
                   ),
+                  if (isAdmin && report.aiFlagged) ...[
+                    const SizedBox(height: 4),
+                    const AiFlagBadge(label: 'Possible AI photo'),
+                  ],
                 ],
               ),
             ),
